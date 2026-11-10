@@ -22,20 +22,21 @@ const mockClient = {
 
 const publishedMessages = [];
 const mockMqttClient = {
-  on: (event, callback) => {},
-  publish: (topic, message) => {
-    publishedMessages.push({ topic, message: JSON.parse(message) });
+  on: () => {},
+  subscribe: () => {},
+  publish: (topic, message, opts, cb) => {
+    let parsed = message;
+    try { parsed = JSON.parse(message); } catch (e) {}
+    publishedMessages.push({ topic, message: parsed, opts: typeof opts === 'object' ? opts : {} });
+    if (typeof opts === 'function') opts();
+    if (typeof cb === 'function') cb();
   }
 };
 
-const mockMqtt = {
-  connect: () => mockMqttClient
-};
-
-require.cache[require.resolve('mqtt')] = { exports: mockMqtt };
+require.cache[require.resolve('mqtt')] = { exports: { connect: () => mockMqttClient } };
 require.cache[require.resolve('@serialport/stream')] = {
   exports: {
-    SerialPortStream: function() {
+    SerialPortStream: function () {
       return mockClient;
     }
   }
@@ -48,118 +49,263 @@ require.cache[require.resolve('@serialport/bindings-cpp')] = {
 
 // Now import the main module
 const app = require('../main.js');
+// Keep state files written during publishing tests out of the repository
+app.env.PERSIST_PATH = fs.mkdtempSync(path.join(require('os').tmpdir(), 'logarex-test-'));
 
-// Constants for test SML payloads
-const VALID_PAYLOAD = 
-`1-0:1.8.0*255(00012345.67)
-1-0:2.8.0*255(00000012.34)
-1-0:1.8.1*255(00000123.45)
-1-0:1.8.2*255(00000123.45)
-1-0:1.8.0*96(00000001.23)
-1-0:1.8.0*97(00000007.89)
-1-0:1.8.0*98(00000030.12)
-1-0:1.8.0*99(00000365.45)
-1-0:16.7.0*255(000450)`;
+const KEYS = ['total', 'total_to_grid', 'total_day', 'total_night', 'total_1d', 'total_7d', 'total_30d', 'total_365d', 'current_power'];
 
-const SCRAMBLED_PAYLOAD =
-`1-0:1.8.0*255(00012345.67)
-1-0:2.8.0*255(garbage_val)
-1-0:1.8.1*255(00000123.45)
-random line that does not belong
-1-0:1.8.2*255(00000123.45)
-1-0:1.8.0*96(00000001.23)
-1-0:1.8.0*97(00000007.89)
-1-0:1.8.0*98(00000030.12)
-1-0:1.8.0*99(00000365.45)
-1-0:16.7.0*255(000450)`;
+// Telegram in the format the Logarex meter sends (values taken from the real main meter)
+function telegram(overrides = {}) {
+  const v = {
+    total: '041936.0181', total_to_grid: '000224.5000', total_day: '024188.0980', total_night: '017747.9201',
+    total_1d: '000035.2', total_7d: '000261.3', total_30d: '000625.0', total_365d: '008600.1', current_power: '000262',
+    ...overrides
+  };
+  return [
+    '/LOG5LK13BE803039',
+    '',
+    '1-0:96.1.0*255(001LOG0065800041)',
+    `1-0:1.8.0*255(${v.total}*kWh)`,
+    `1-0:2.8.0*255(${v.total_to_grid}*kWh)`,
+    `1-0:1.8.1*255(${v.total_day}*kWh)`,
+    `1-0:1.8.2*255(${v.total_night}*kWh)`,
+    `1-0:1.8.0*96(${v.total_1d}*kWh)`,
+    `1-0:1.8.0*97(${v.total_7d}*kWh)`,
+    `1-0:1.8.0*98(${v.total_30d}*kWh)`,
+    `1-0:1.8.0*99(${v.total_365d}*kWh)`,
+    `1-0:16.7.0*255(${v.current_power}*W)`,
+    '1-0:C.1.0*255(ffff)'
+  ].join('\r\n');
+}
 
-test('Parser Module Tests', async (t) => {
-  await t.test('should parse valid telemetry payloads correctly', () => {
-    const dataPoint = app.parseMessage(VALID_PAYLOAD);
-    assert.strictEqual(dataPoint.total, 12345.67);
-    assert.strictEqual(dataPoint.total_to_grid, 12.34);
-    assert.strictEqual(dataPoint.total_day, 123.45);
-    assert.strictEqual(dataPoint.total_night, 123.45);
-    assert.strictEqual(dataPoint.total_1d, 1.23);
-    assert.strictEqual(dataPoint.total_7d, 7.89);
-    assert.strictEqual(dataPoint.total_30d, 30.12);
-    assert.strictEqual(dataPoint.total_365d, 365.45);
-    assert.strictEqual(dataPoint.current_power, 450);
+const VALID = {
+  total: 41936.0181, total_to_grid: 224.5, total_day: 24188.098, total_night: 17747.9201,
+  total_1d: 35.2, total_7d: 261.3, total_30d: 625, total_365d: 8600.1, current_power: 262
+};
+
+function resetState() {
+  for (const key in app.lastValidValues) delete app.lastValidValues[key];
+  app.resetRebaseCandidate();
+  app.health.inError = false;
+  app.health.lastValidAt = Date.now();
+  app.health.rejectedSinceValid = 0;
+  app.health.lastRejectReasons = [];
+  publishedMessages.length = 0;
+}
+
+test('Parser', async (t) => {
+  await t.test('parses a complete telegram including units and CRLF', () => {
+    assert.deepStrictEqual(app.parseMessage(telegram()), VALID);
   });
 
-  await t.test('should handle missing and scrambled/invalid formats gracefully', () => {
-    const dataPoint = app.parseMessage(SCRAMBLED_PAYLOAD);
-    // valid fields should parse correctly
-    assert.strictEqual(dataPoint.total, 12345.67);
-    assert.strictEqual(dataPoint.total_day, 123.45);
-    // corrupted fields must resolve to NaN or be missing
-    assert(isNaN(dataPoint.total_to_grid));
+  await t.test('marks malformed values as NaN', () => {
+    const dataPoint = app.parseMessage(telegram({ total_to_grid: 'garbage_val' }));
+    assert.strictEqual(dataPoint.total, 41936.0181);
+    assert(Number.isNaN(dataPoint.total_to_grid));
   });
 
-  await t.test('should return an empty object for pure noise payloads', () => {
-    const dataPoint = app.parseMessage('random binary noise\nand scrambled serial characters\nthat mean nothing');
-    assert.deepStrictEqual(dataPoint, {});
+  await t.test('marks empty values as NaN', () => {
+    assert(Number.isNaN(app.parseMessage('1-0:1.8.0*255()').total));
   });
 
-  await t.test('should return fewer than 8 keys for incomplete/partial payloads', () => {
-    // Only includes 3 fields
-    const partialPayload = 
-`1-0:1.8.0*255(00012345.67)
-1-0:2.8.0*255(00000012.34)
-1-0:1.8.1*255(00000123.45)`;
-    const dataPoint = app.parseMessage(partialPayload);
-    assert.strictEqual(Object.keys(dataPoint).length, 3);
+  await t.test('ignores truncated lines instead of reading a partial number', () => {
+    // Old fixed-offset parser read "7" from such a line
+    const dataPoint = app.parseMessage('1-0:1.8.0*97(00007');
+    assert.strictEqual(dataPoint.total_7d, undefined);
   });
 
-  await t.test('should handle empty/broken value fields with NaN', () => {
-    const emptyValuePayload = `1-0:1.8.0*255()`;
-    const dataPoint = app.parseMessage(emptyValuePayload);
-    assert(isNaN(dataPoint.total));
+  await t.test('returns an empty object for noise', () => {
+    assert.deepStrictEqual(app.parseMessage('random binary noise\nand scrambled serial characters'), {});
+  });
+
+  await t.test('marks a register that appears twice with different values as NaN', () => {
+    const dataPoint = app.parseMessage('1-0:1.8.0*255(000001.0*kWh)\n1-0:1.8.0*255(000002.0*kWh)');
+    assert(Number.isNaN(dataPoint.total));
   });
 });
 
-test('Plausibility Engine Tests', async (t) => {
+test('Telegram validation', async (t) => {
+  await t.test('accepts a consistent telegram', () => {
+    assert.deepStrictEqual(app.validateTelegram({ ...VALID }), []);
+  });
+
+  await t.test('rejects telegrams with missing keys', () => {
+    const { total_night, ...partial } = VALID;
+    assert.deepStrictEqual(app.validateTelegram(partial), ['missing total_night']);
+  });
+
+  await t.test('rejects NaN values', () => {
+    assert.deepStrictEqual(app.validateTelegram({ ...VALID, current_power: NaN }), ['invalid current_power']);
+  });
+
+  await t.test('rejects total != total_day + total_night', () => {
+    const errors = app.validateTelegram({ ...VALID, total_night: 17723.1908 });
+    assert.strictEqual(errors.length, 1);
+    assert.match(errors[0], /total_day \+ total_night/);
+  });
+
+  await t.test('rejects unordered rolling windows (7d = 0 while 1d = 10.1)', () => {
+    const errors = app.validateTelegram({ ...VALID, total_1d: 10.1, total_7d: 0 });
+    assert(errors.some(e => e.startsWith('total_1d')));
+  });
+
+  await t.test('rejects implausible current_power', () => {
+    const errors = app.validateTelegram({ ...VALID, current_power: 999999 });
+    assert(errors.some(e => e.startsWith('current_power out of range')));
+  });
+});
+
+test('Jump detection', async (t) => {
+  t.beforeEach(resetState);
+  const now = Date.parse('2026-11-10T08:00:00Z');
+
+  await t.test('accepts first telegram without baseline', () => {
+    assert.deepStrictEqual(app.checkJumps(VALID, {}, now), []);
+  });
+
+  await t.test('blocks decreasing registers', () => {
+    const errors = app.checkJumps(VALID, { total: VALID.total + 1, _timestamp: now - 1000 }, now);
+    assert.match(errors[0], /jump at total/);
+  });
+
+  await t.test('limits increases by MAX_POWER_KW * elapsed time', () => {
+    const ref = { total: VALID.total - 1, _timestamp: now - 30000 }; // 1 kWh in 30 s = 120 kW
+    assert.strictEqual(app.checkJumps(VALID, ref, now).length, 1);
+    const refLongAgo = { total: VALID.total - 1, _timestamp: now - 3600000 }; // 1 kWh in 1 h
+    assert.deepStrictEqual(app.checkJumps(VALID, refLongAgo, now), []);
+  });
+
+  await t.test('accepts large increases after a long downtime', () => {
+    const ref = { total: VALID.total - 200, _timestamp: now - 7 * 24 * 3600000 };
+    assert.deepStrictEqual(app.checkJumps(VALID, ref, now), []);
+  });
+
+  await t.test('falls back to 10 kWh for legacy state files without timestamp', () => {
+    assert.strictEqual(app.checkJumps(VALID, { total: VALID.total - 11 }, now).length, 1);
+    assert.deepStrictEqual(app.checkJumps(VALID, { total: VALID.total - 9 }, now), []);
+  });
+});
+
+test('Baseline handling', async (t) => {
+  t.beforeEach(resetState);
+  const now = Date.parse('2026-11-10T08:00:00Z');
+
+  await t.test('updates all cumulative baselines on a valid telegram', () => {
+    assert.strictEqual(app.evaluateTelegram({ ...VALID }, now).valid, true);
+    assert.strictEqual(app.lastValidValues.total_night, VALID.total_night);
+    assert.strictEqual(app.lastValidValues._timestamp, now);
+  });
+
+  await t.test('recovers from a stale baseline after consecutive consistent telegrams', () => {
+    // Situation seen in production: total_night baseline stuck 24.7 kWh behind
+    Object.assign(app.lastValidValues, { total: 41911.29, total_to_grid: 224.5, total_day: 24188.098, total_night: 17723.1908 });
+    const confirmations = app.env.REBASE_CONFIRMATIONS;
+    for (let i = 1; i < confirmations; i++) {
+      assert.strictEqual(app.evaluateTelegram({ ...VALID }, now + i * 1000).valid, false);
+    }
+    assert.strictEqual(app.evaluateTelegram({ ...VALID }, now + confirmations * 1000).valid, true);
+    assert.strictEqual(app.lastValidValues.total_night, VALID.total_night);
+  });
+
+  await t.test('does not re-baseline on alternating corrupted values', () => {
+    app.evaluateTelegram({ ...VALID }, now);
+    for (let i = 1; i <= 10; i++) {
+      const bogus = i % 2 ? 50000 : 60000;
+      const result = app.evaluateTelegram({ ...VALID, total: bogus, total_day: bogus - VALID.total_night }, now + i * 1000);
+      assert.strictEqual(result.valid, false);
+    }
+    assert.strictEqual(app.lastValidValues.total, VALID.total);
+  });
+});
+
+test('Publishing', async (t) => {
   t.beforeEach(() => {
-    // Reset state baseline
-    for (let key in app.lastValidValues) {
-      delete app.lastValidValues[key];
+    resetState();
+    app.env.DATA_INTERVAL = -1;
+  });
+
+  const stateMessages = () => publishedMessages.filter(m => m.topic === app.env.MQTT_TOPIC);
+
+  await t.test('publishes fragmented telegrams completely and retained', () => {
+    const raw = telegram() + '\r\n!';
+    mockEvents['data'](Buffer.from(raw.slice(0, 100)));
+    mockEvents['data'](Buffer.from(raw.slice(100, 250)));
+    assert.strictEqual(stateMessages().length, 0);
+    mockEvents['data'](Buffer.from(raw.slice(250)));
+
+    assert.strictEqual(stateMessages().length, 1);
+    const msg = stateMessages()[0];
+    assert.deepStrictEqual(Object.keys(msg.message).sort(), [...KEYS].sort());
+    assert.deepStrictEqual(msg.message, VALID);
+    assert.strictEqual(msg.opts.retain, true);
+  });
+
+  await t.test('never publishes partial or inconsistent telegrams', () => {
+    const partial = telegram().split('\r\n').filter(l => !l.startsWith('1-0:1.8.2')).join('\r\n');
+    mockEvents['data'](Buffer.from(partial + '\r\n!'));
+    mockEvents['data'](Buffer.from(telegram({ total_7d: '000000.0' }) + '\r\n!'));
+    mockEvents['data'](Buffer.from(telegram({ current_power: 'xx' }) + '\r\n!'));
+    assert.strictEqual(stateMessages().length, 0);
+    assert.strictEqual(app.health.rejectedSinceValid, 3);
+  });
+
+  await t.test('publishes every message with all keys', () => {
+    for (let i = 0; i < 5; i++) {
+      mockEvents['data'](Buffer.from(telegram() + '\r\n!'));
+    }
+    assert.strictEqual(stateMessages().length, 5);
+    for (const m of stateMessages()) {
+      for (const key of KEYS) assert(Number.isFinite(m.message[key]), `missing ${key}`);
     }
   });
 
-  await t.test('should initialize values on first run when baseline is empty', () => {
-    const data = { total: 1000, total_to_grid: 50 };
-    const valid = app.validatePlausibility(data);
-    assert.strictEqual(valid, true);
-    assert.strictEqual(app.lastValidValues.total, 1000);
-    assert.strictEqual(app.lastValidValues.total_to_grid, 50);
+  await t.test('discards a runaway buffer without end marker', () => {
+    mockEvents['data'](Buffer.from('x'.repeat(10000)));
+    assert.strictEqual(app.health.rejectedSinceValid, 1);
+    mockEvents['data'](Buffer.from(telegram() + '\r\n!'));
+    assert.strictEqual(stateMessages().length, 1);
+  });
+});
+
+test('Watchdog', async (t) => {
+  t.beforeEach(resetState);
+  const availability = () => publishedMessages.filter(m => m.topic === app.env.AVAILABILITY_TOPIC).map(m => m.message);
+
+  await t.test('stays quiet while valid telegrams arrive', () => {
+    assert.strictEqual(app.checkWatchdog(app.health.lastValidAt + app.env.INVALID_TIMEOUT - 1), false);
+    assert.strictEqual(app.health.inError, false);
   });
 
-  await t.test('should accept plausible slight increases', () => {
-    app.lastValidValues.total = 1000;
-    const data = { total: 1005 }; // +5 kWh (under the 10 kWh limit)
-    const valid = app.validatePlausibility(data);
-    assert.strictEqual(valid, true);
-    assert.strictEqual(app.lastValidValues.total, 1005);
+  await t.test('raises an error and marks sensors unavailable after INVALID_TIMEOUT', () => {
+    mockClient.isOpen = true; // reader gets closed (mock emits no 'close', so no reconnect timer)
+    const now = app.health.lastValidAt + app.env.INVALID_TIMEOUT;
+    assert.strictEqual(app.checkWatchdog(now), true);
+    assert.strictEqual(app.health.inError, true);
+    assert.deepStrictEqual(availability(), ['offline']);
   });
 
-  await t.test('should block decreasing cumulative values and restore previous baseline', () => {
-    app.lastValidValues.total = 1000;
-    const data = { total: 999 }; // decrease by 1
-    const valid = app.validatePlausibility(data);
-    assert.strictEqual(valid, false);
-    // Data point should be reverted to the old value
-    assert.strictEqual(data.total, 1000);
-    // baseline should remain unchanged
-    assert.strictEqual(app.lastValidValues.total, 1000);
+  await t.test('becomes available again with the next valid telegram', () => {
+    app.health.inError = true;
+    app.env.DATA_INTERVAL = -1;
+    app.processTelegram(telegram());
+    assert.strictEqual(app.health.inError, false);
+    assert.deepStrictEqual(availability(), ['online']);
   });
+});
 
-  await t.test('should block excessive jumps and restore previous baseline', () => {
-    app.lastValidValues.total = 1000;
-    const data = { total: 1015 }; // +15 kWh (above 10 kWh limit)
-    const valid = app.validatePlausibility(data);
-    assert.strictEqual(valid, false);
-    assert.strictEqual(data.total, 1000);
-    assert.strictEqual(app.lastValidValues.total, 1000);
+test('Discovery config', async (t) => {
+  t.beforeEach(resetState);
+
+  await t.test('is retained, has availability and no deprecated keys', () => {
+    const config = app.registerSubConfig('total');
+    const msg = publishedMessages.find(m => m.topic === 'homeassistant/sensor/energy_main_total/config');
+    assert.strictEqual(msg.opts.retain, true);
+    assert.strictEqual(config.object_id, undefined);
+    assert.strictEqual(config.entity_id, undefined);
+    assert.strictEqual(config.device.via_device, undefined);
+    assert.strictEqual(config.default_entity_id, 'sensor.energy_main_total');
+    assert.strictEqual(config.availability_topic, 'house/power/main/availability');
+    assert.strictEqual(config.value_template, '{{ value_json.total if value_json.total is defined else this.state }}');
   });
 });
 
@@ -167,7 +313,6 @@ test('Persistence File Sync Tests', async (t) => {
   const testDir = './test_state_dir';
   const testFile = path.join(testDir, `last_values_${app.env.POWER_TYPE}.json`);
 
-  // Cleanup helper
   const clean = () => {
     try {
       if (fs.existsSync(testFile)) fs.unlinkSync(testFile);
@@ -180,10 +325,9 @@ test('Persistence File Sync Tests', async (t) => {
 
   t.before(() => {
     clean();
-    // Temporarily patch persist path
     originalPersistPath = app.env.PERSIST_PATH;
     app.env.PERSIST_PATH = testDir;
-    for (let key in app.lastValidValues) delete app.lastValidValues[key];
+    for (const key in app.lastValidValues) delete app.lastValidValues[key];
   });
 
   t.after(() => {
@@ -193,63 +337,25 @@ test('Persistence File Sync Tests', async (t) => {
 
   await t.test('should create folder and persist file atomically', async () => {
     app.lastValidValues.total = 5555;
+    app.lastValidValues._timestamp = 1234;
     await app.saveState();
-    
+
     assert(fs.existsSync(testFile));
     const data = JSON.parse(fs.readFileSync(testFile, 'utf8'));
     assert.strictEqual(data.total, 5555);
+    assert.strictEqual(data._timestamp, 1234);
   });
 
   await t.test('should load persisted files successfully', () => {
-    for (let key in app.lastValidValues) delete app.lastValidValues[key];
+    for (const key in app.lastValidValues) delete app.lastValidValues[key];
     app.loadState();
     assert.strictEqual(app.lastValidValues.total, 5555);
   });
 
   await t.test('should handle corrupt file gracefully', () => {
     fs.writeFileSync(testFile, 'corrupted json data', 'utf8');
-    for (let key in app.lastValidValues) delete app.lastValidValues[key];
-    
-    // Should log and not throw
+    for (const key in app.lastValidValues) delete app.lastValidValues[key];
     assert.doesNotThrow(() => app.loadState());
     assert.deepStrictEqual(app.lastValidValues, {});
-  });
-});
-
-test('Integration: Packet Stream Buffering', async (t) => {
-  await t.test('should process fragmented messages separated by ! delimiter', () => {
-    publishedMessages.length = 0; // Reset published array
-    
-    // Simulate stream receiving data in chunks
-    const chunk1 = '1-0:1.8.0*255(00012345.67)\n1-0:2.8.0*255(00000012.34)\n';
-    const chunk2 = '1-0:1.8.1*255(00000123.45)\n1-0:1.8.2*255(00000123.45)\n1-0:1.8.0*96(00000001.23)\n';
-    const chunk3 = '1-0:1.8.0*97(00000007.89)\n1-0:1.8.0*98(00000030.12)\n1-0:1.8.0*99(00000365.45)\n1-0:16.7.0*255(000450)\n!';
-    
-    // Feed chunk 1
-    mockEvents['data'](Buffer.from(chunk1));
-    assert.strictEqual(publishedMessages.length, 0); // Incomplete
-    
-    // Feed chunk 2
-    mockEvents['data'](Buffer.from(chunk2));
-    assert.strictEqual(publishedMessages.length, 0); // Still incomplete
-    
-    // Adjust timing constraints temporarily to allow instant updates
-    const oldInterval = app.env.DATA_INTERVAL;
-    app.env.DATA_INTERVAL = -1; 
-    
-    // Feed chunk 3 (complete frame)
-    mockEvents['data'](Buffer.from(chunk3));
-    
-    // Restore timing
-    app.env.DATA_INTERVAL = oldInterval;
-    
-    // Filter messages sent to the actual data state topic
-    const stateMessages = publishedMessages.filter(m => m.topic === app.env.MQTT_TOPIC);
-
-    // Verify exactly 1 telemetry message got parsed, verified, and published
-    assert.strictEqual(stateMessages.length, 1);
-    const msg = stateMessages[0].message;
-    assert.strictEqual(msg.total, 12345.67);
-    assert.strictEqual(msg.current_power, 450);
   });
 });
