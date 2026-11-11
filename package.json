@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node main.js",
-    "test": "node --test tests/app.test.js"
+    "test": "node --test tests/"
   },
   "dependencies": {
     "@serialport/bindings-cpp": "^13.0.1",

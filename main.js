@@ -140,24 +140,37 @@ const OBIS_MAP = {
 const KEYS = Object.values(OBIS_MAP);
 // Cumulative meter registers: must never decrease and can only grow by MAX_POWER_KW * elapsed time
 const CUMULATIVE_KEYS = ['total', 'total_to_grid', 'total_day', 'total_night'];
+// Registers linked by total = total_day + total_night
+const SUM_KEYS = ['total', 'total_day', 'total_night'];
 // Rolling consumption windows: must be ordered 1d <= 7d <= 30d <= 365d
 const ROLLING_KEYS = ['total_1d', 'total_7d', 'total_30d', 'total_365d'];
+const EPSILON = 0.00005; // registers have 4 decimals
+// Fallback limit for an increase when no timestamp of the stored value is known (legacy state file)
+const LEGACY_MAX_INCREASE = 10;
 
-// Saves last valid values (plus `_timestamp` of when they were read) to detect jumps
+/**
+ * Last accepted values of the cumulative registers, persisted to disk.
+ * `_ts` holds the time each register was last accepted.
+ * Only values that passed all checks ever end up here.
+ */
 const lastValidValues = {};
+// Last valid value of every key (incl. rolling values and current_power); this is what gets published
+const currentValues = {};
+// Per register: candidate for a new baseline after a blocked jump { value, ts, count }
+const rebaseCandidates = {};
 
 // Telegram health / watchdog state
+const startedAt = Date.now();
 const health = {
-  lastValidAt: Date.now(),
+  lastUsableAt: Date.now(), // last telegram with at least one valid register
   inError: false,
-  rejectedSinceValid: 0,
-  lastRejectReasons: [],
+  keyValidAt: {}, // key -> time of last valid reading
+  keyErrorLoggedAt: {}, // key -> time the watchdog last reported this key
+  lastReasons: {}, // key -> last reason why the reading was rejected
+  rejectedSinceUsable: 0,
   lastRejectLogAt: 0,
   suppressedRejectLogs: 0
 };
-
-// Candidate for a new baseline after a jump was blocked
-let rebaseCandidate = null;
 
 function loadState() {
   const filePath = getStateFilePath();
@@ -166,8 +179,23 @@ function loadState() {
       const dataStr = fs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(dataStr);
       if (parsed && typeof parsed === 'object') {
-        Object.assign(lastValidValues, parsed);
+        for (const key of CUMULATIVE_KEYS) {
+          if (Number.isFinite(parsed[key])) {
+            lastValidValues[key] = parsed[key];
+            // Published until the register delivers a valid reading again
+            currentValues[key] = parsed[key];
+          }
+        }
+        lastValidValues._ts = {};
+        for (const key of CUMULATIVE_KEYS) {
+          const ts = parsed._ts && parsed._ts[key] !== undefined ? parsed._ts[key] : parsed._timestamp;
+          if (typeof ts === 'number') lastValidValues._ts[key] = ts;
+        }
         console.log(`Loaded last valid values from ${filePath}:`, lastValidValues);
+        if (!baselineSumConsistent()) {
+          console.warn('⚠️ Stored values violate total = total_day + total_night; ' +
+            'the deviating register will be corrected from the first consistent telegrams');
+        }
       }
     } else {
       console.log(`No previous state file found at ${filePath}. Starting fresh.`);
@@ -231,125 +259,168 @@ function parseMessage(message) {
   return dataPoint;
 }
 
-/**
- * Checks a single telegram on its own: completeness, number format, ranges and internal consistency.
- * Returns a list of problems (empty = ok).
- */
-function validateTelegram(dataPoint) {
-  const errors = [];
-  for (const key of KEYS) {
-    if (!(key in dataPoint)) {
-      errors.push(`missing ${key}`);
-    } else if (!Number.isFinite(dataPoint[key])) {
-      errors.push(`invalid ${key}`);
-    }
-  }
-  if (errors.length > 0) return errors;
-
-  for (const key of [...CUMULATIVE_KEYS, ...ROLLING_KEYS]) {
-    if (dataPoint[key] < 0) errors.push(`negative ${key}: ${dataPoint[key]}`);
-  }
-  if (Math.abs(dataPoint.current_power) > env.MAX_POWER_KW * 1000) {
-    errors.push(`current_power out of range: ${dataPoint.current_power} W`);
-  }
-  const tariffSum = dataPoint.total_day + dataPoint.total_night;
-  if (Math.abs(dataPoint.total - tariffSum) > env.SUM_TOLERANCE) {
-    errors.push(`total (${dataPoint.total}) != total_day + total_night (${round(tariffSum)})`);
-  }
-  for (let i = 1; i < ROLLING_KEYS.length; i++) {
-    const smaller = ROLLING_KEYS[i - 1];
-    const larger = ROLLING_KEYS[i];
-    if (dataPoint[smaller] > dataPoint[larger] + env.SUM_TOLERANCE) {
-      errors.push(`${smaller} (${dataPoint[smaller]}) > ${larger} (${dataPoint[larger]})`);
-    }
-  }
-  if (dataPoint.total_365d > dataPoint.total + env.SUM_TOLERANCE) {
-    errors.push(`total_365d (${dataPoint.total_365d}) > total (${dataPoint.total})`);
-  }
-  return errors;
-}
-
-/**
- * Checks the cumulative registers against a reference reading (`_timestamp` = time of that reading).
- * A register may not decrease and may grow at most by MAX_POWER_KW * elapsed hours.
- * Returns a list of problems (empty = ok). Without reference values everything is accepted.
- */
-function checkJumps(dataPoint, reference, now = Date.now()) {
-  const errors = [];
-  const refTime = reference._timestamp;
-  for (const key of CUMULATIVE_KEYS) {
-    const oldValue = reference[key];
-    if (oldValue === undefined) continue;
-    const diff = dataPoint[key] - oldValue;
-    let maxIncrease;
-    if (typeof refTime === 'number' && refTime <= now) {
-      const hours = (now - refTime) / 3600000;
-      maxIncrease = env.MAX_POWER_KW * hours + 0.01;
-    } else {
-      // Legacy state file without timestamp: fall back to the old fixed limit
-      maxIncrease = 10;
-    }
-    if (diff < -0.0001 || diff > maxIncrease) {
-      errors.push(`jump at ${key}: old ${oldValue}, new ${dataPoint[key]} (diff ${round(diff)} kWh, max +${round(maxIncrease)})`);
-    }
-  }
-  return errors;
-}
-
 function round(value) {
   return Math.round(value * 10000) / 10000;
 }
 
-function acceptBaseline(dataPoint, now) {
-  for (const key of CUMULATIVE_KEYS) {
-    lastValidValues[key] = dataPoint[key];
-  }
-  lastValidValues._timestamp = now;
+function sumConsistent(values) {
+  return Math.abs(values.total - (values.total_day + values.total_night)) <= env.SUM_TOLERANCE;
+}
+
+function baselineSumConsistent() {
+  if (!SUM_KEYS.every(key => Number.isFinite(lastValidValues[key]))) return true;
+  return sumConsistent(lastValidValues);
+}
+
+/** Maximum physically possible increase of a register since `ts`. */
+function maxIncrease(ts, now) {
+  if (typeof ts !== 'number' || ts > now) return LEGACY_MAX_INCREASE;
+  return env.MAX_POWER_KW * (now - ts) / 3600000 + 0.01;
 }
 
 /**
- * Full check of one telegram including jump detection and re-baselining.
- * Returns { valid, errors }. On success the baseline is updated.
+ * Classifies a cumulative reading against the stored baseline:
+ * 'new' (no baseline), 'ok', 'decrease' or 'jump'.
+ */
+function classify(key, value, now) {
+  const oldValue = lastValidValues[key];
+  if (oldValue === undefined) return { status: 'new' };
+  const ts = lastValidValues._ts && lastValidValues._ts[key];
+  const diff = value - oldValue;
+  const limit = maxIncrease(ts, now);
+  if (diff < -EPSILON) {
+    return { status: 'decrease', reason: `${key} decreased: old ${oldValue}, new ${value}` };
+  }
+  if (diff > limit) {
+    return { status: 'jump', reason: `${key} jumped: old ${oldValue}, new ${value} (+${round(diff)} kWh, max +${round(limit)})` };
+  }
+  return { status: 'ok' };
+}
+
+/**
+ * Counts consecutive readings that are plausible among each other
+ * (each >= the previous one, increase physically possible). Returns true once confirmed.
+ */
+function confirmCandidate(key, value, now) {
+  const cand = rebaseCandidates[key];
+  if (cand && value >= cand.value - EPSILON && value - cand.value <= maxIncrease(cand.ts, now)) {
+    rebaseCandidates[key] = { value, ts: now, count: cand.count + 1 };
+  } else {
+    rebaseCandidates[key] = { value, ts: now, count: 1 };
+  }
+  return rebaseCandidates[key].count >= env.REBASE_CONFIRMATIONS;
+}
+
+/**
+ * Checks every register of a telegram on its own.
+ * Returns { accepted: {key: value}, rejected: {key: reason} }.
+ * Accepted cumulative values are written to the baseline; rejected registers keep their last valid value.
  */
 function evaluateTelegram(dataPoint, now = Date.now()) {
-  const errors = validateTelegram(dataPoint);
-  if (errors.length > 0) {
-    return { valid: false, errors };
+  const accepted = {};
+  const rejected = {};
+  const formatOk = {};
+
+  // 1. Format and range of each register
+  for (const key of KEYS) {
+    const value = dataPoint[key];
+    if (!(key in dataPoint)) {
+      rejected[key] = `missing ${key}`;
+    } else if (!Number.isFinite(value)) {
+      rejected[key] = `invalid ${key}`;
+    } else if (key === 'current_power' ? Math.abs(value) > env.MAX_POWER_KW * 1000 : value < 0) {
+      rejected[key] = `${key} out of range: ${value}`;
+    } else {
+      formatOk[key] = true;
+    }
   }
 
-  const jumpErrors = checkJumps(dataPoint, lastValidValues, now);
-  if (jumpErrors.length === 0) {
-    rebaseCandidate = null;
-    acceptBaseline(dataPoint, now);
-    return { valid: true, errors: [] };
+  // 2. Rolling windows: if the order is broken we cannot tell which one is wrong -> keep all
+  if (ROLLING_KEYS.every(key => formatOk[key])) {
+    for (let i = 1; i < ROLLING_KEYS.length; i++) {
+      const smaller = ROLLING_KEYS[i - 1];
+      const larger = ROLLING_KEYS[i];
+      if (dataPoint[smaller] > dataPoint[larger] + env.SUM_TOLERANCE) {
+        const reason = `${smaller} (${dataPoint[smaller]}) > ${larger} (${dataPoint[larger]})`;
+        for (const key of ROLLING_KEYS) rejected[key] = reason;
+        break;
+      }
+    }
+  }
+  for (const key of [...ROLLING_KEYS, 'current_power']) {
+    if (formatOk[key] && !rejected[key]) accepted[key] = dataPoint[key];
   }
 
-  // The telegram is consistent in itself but does not fit the stored baseline.
-  // That happens after a long downtime, a meter exchange or a corrupted state file.
-  // Accept it only once enough consecutive telegrams agree with each other.
-  if (rebaseCandidate && checkJumps(dataPoint, rebaseCandidate.values, now).length === 0) {
-    rebaseCandidate = { values: { ...dataPoint, _timestamp: now }, count: rebaseCandidate.count + 1 };
-  } else {
-    rebaseCandidate = { values: { ...dataPoint, _timestamp: now }, count: 1 };
+  // 3. Cumulative registers: monotonic, physically possible, sum rule
+  const status = {};
+  for (const key of CUMULATIVE_KEYS) {
+    if (!formatOk[key]) continue;
+    status[key] = classify(key, dataPoint[key], now);
   }
 
-  if (rebaseCandidate.count >= env.REBASE_CONFIRMATIONS) {
-    console.warn(`⚠️ Accepting new baseline after ${rebaseCandidate.count} consistent telegrams (${jumpErrors.join('; ')})`);
-    rebaseCandidate = null;
-    acceptBaseline(dataPoint, now);
-    return { valid: true, errors: [] };
+  const sumEvaluable = SUM_KEYS.every(key => formatOk[key]);
+  const sumOk = sumEvaluable && sumConsistent(dataPoint);
+  const healing = !baselineSumConsistent();
+
+  if (sumEvaluable && !sumOk) {
+    const plausible = SUM_KEYS.filter(key => ['ok', 'new'].includes(status[key].status));
+    const culprits = SUM_KEYS.filter(key => !plausible.includes(key));
+    const reason = `total (${dataPoint.total}) != total_day + total_night (${round(dataPoint.total_day + dataPoint.total_night)})`;
+    if (culprits.length === 1) {
+      // Exactly one register breaks the sum: that one is wrong, the other two are fine
+      status[culprits[0]] = { status: 'sum', reason: `${culprits[0]} wrong, ${reason}` };
+    } else {
+      // Cannot tell which register is wrong -> keep all three
+      for (const key of SUM_KEYS) status[key] = { status: 'sum', reason };
+    }
   }
 
-  return { valid: false, errors: jumpErrors };
+  for (const key of CUMULATIVE_KEYS) {
+    if (!status[key]) continue;
+    const value = dataPoint[key];
+    const { status: s, reason } = status[key];
+    const inSum = SUM_KEYS.includes(key);
+
+    if (s === 'ok' || s === 'new') {
+      delete rebaseCandidates[key];
+      accepted[key] = value;
+      continue;
+    }
+
+    // Candidates for a new baseline need a telegram that is consistent in itself
+    const consistent = !inSum || sumOk;
+    // A decrease is only ever accepted to repair a stored state that violates the sum rule
+    const mayRebase = consistent && (s === 'jump' || (s === 'decrease' && inSum && healing));
+    if (mayRebase && confirmCandidate(key, value, now)) {
+      console.warn(`⚠️ ${key}: accepting new baseline ${value} after ${rebaseCandidates[key].count} consistent readings (${reason})`);
+      delete rebaseCandidates[key];
+      accepted[key] = value;
+      continue;
+    }
+    if (!mayRebase) delete rebaseCandidates[key];
+    rejected[key] = reason;
+  }
+
+  // 4. Store accepted cumulative values as new baseline
+  if (!lastValidValues._ts) lastValidValues._ts = {};
+  for (const key of CUMULATIVE_KEYS) {
+    if (key in accepted) {
+      lastValidValues[key] = accepted[key];
+      lastValidValues._ts[key] = now;
+    }
+  }
+  for (const key of Object.keys(accepted)) {
+    currentValues[key] = accepted[key];
+  }
+  return { accepted, rejected };
 }
 
 function logRejection(errors, now) {
-  health.rejectedSinceValid++;
-  health.lastRejectReasons = errors;
+  health.rejectedSinceUsable++;
   // Meters send a telegram every few seconds - keep the log readable
   if (env.DEBUG || now - health.lastRejectLogAt >= 60000) {
-    const suppressed = health.suppressedRejectLogs > 0 ? ` (+${health.suppressedRejectLogs} more rejected since last log)` : '';
-    console.warn(`⚠️ BLOCKED telegram: ${errors.join('; ')}${suppressed}`);
+    const suppressed = health.suppressedRejectLogs > 0 ? ` (+${health.suppressedRejectLogs} more since last log)` : '';
+    console.warn(`⚠️ BLOCKED: ${errors.join('; ')}${suppressed}`);
     health.lastRejectLogAt = now;
     health.suppressedRejectLogs = 0;
   } else {
@@ -362,45 +433,65 @@ function publishAvailability() {
   mqttclient.publish(env.AVAILABILITY_TOPIC, state, { retain: true, qos: 1 });
 }
 
-function publishState(dataPoint) {
+function publishState(values) {
   const payload = {};
-  for (const key of KEYS) payload[key] = dataPoint[key];
+  for (const key of KEYS) payload[key] = values[key];
   mqttclient.publish(env.MQTT_TOPIC, JSON.stringify(payload), { retain: true });
 }
 
 /**
- * Handles one raw telegram: parse, validate and publish (throttled by DATA_INTERVAL).
+ * Handles one raw telegram: parse, validate each register and publish (throttled by DATA_INTERVAL).
+ * Always publishes a complete message; rejected registers keep their last valid value.
+ * Returns the evaluation result, or null for noise.
  */
 function processTelegram(message, now = Date.now()) {
   const dataPoint = parseMessage(message);
   if (Object.keys(dataPoint).length === 0) {
     // Not a telegram at all (e.g. noise between telegrams); handled by the watchdog
-    return false;
+    return null;
   }
 
   const result = evaluateTelegram(dataPoint, now);
-  if (!result.valid) {
-    logRejection(result.errors, now);
-    return false;
+  const rejectedKeys = Object.keys(result.rejected);
+  for (const key of KEYS) {
+    if (key in result.accepted) {
+      health.keyValidAt[key] = now;
+      delete health.lastReasons[key];
+    } else {
+      health.lastReasons[key] = result.rejected[key];
+    }
+  }
+  if (rejectedKeys.length > 0) {
+    logRejection([...new Set(Object.values(result.rejected))], now);
+  }
+  if (Object.keys(result.accepted).length === 0) {
+    return result;
   }
 
-  health.lastValidAt = now;
-  health.rejectedSinceValid = 0;
+  health.lastUsableAt = now;
+  health.rejectedSinceUsable = 0;
   if (health.inError) {
     health.inError = false;
-    console.log('✅ Valid telegrams received again, sensors are available again');
+    console.log('✅ Usable telegrams received again, sensors are available again');
     publishAvailability();
+  }
+
+  const missing = KEYS.filter(key => !(key in currentValues));
+  if (missing.length > 0) {
+    // Never send incomplete messages: wait until every register was valid at least once
+    if (env.DEBUG) console.log(`Waiting for first valid value of ${missing.join(', ')}`);
+    return result;
   }
 
   if (now > lastUpdate + env.DATA_INTERVAL) {
     if (env.DEBUG || updateCounter < 11) {
-      console.log('Sending Data Point', dataPoint);
+      console.log('Sending Data Point', currentValues);
     }
     registerConfig();
 
     lastUpdate = now;
-    lastPublished = { ...dataPoint };
-    publishState(dataPoint);
+    lastPublished = { ...currentValues };
+    publishState(currentValues);
     saveState();
 
     updateCounter++;
@@ -408,29 +499,44 @@ function processTelegram(message, now = Date.now()) {
       console.log(`Sent ${updateCounter} messages`);
     }
   }
-  return true;
+  return result;
 }
 
 /**
- * Raises an error when the reading head did not deliver a valid telegram for INVALID_TIMEOUT:
- * the sensors are marked unavailable in Home Assistant and the reader connection is reopened.
+ * Runs periodically.
+ * - A register that had no valid reading for INVALID_TIMEOUT is reported as ERROR (its last valid value is still sent).
+ * - If no usable telegram arrived at all for INVALID_TIMEOUT, the sensors are marked unavailable
+ *   and the reader connection is reopened.
  */
 function checkWatchdog(now = Date.now()) {
-  const silentFor = now - health.lastValidAt;
-  if (silentFor < env.INVALID_TIMEOUT) return false;
+  let raised = false;
 
-  const reasons = health.lastRejectReasons.length ? `last problem: ${health.lastRejectReasons.join('; ')}` : 'no telegrams received';
-  console.error(`❌ ERROR: No valid telegram from the reading head for ${Math.round(silentFor / 1000)} s ` +
-    `(${health.rejectedSinceValid} rejected, ${reasons}). Check the IR head position/cable.`);
-
-  if (!health.inError) {
-    health.inError = true;
-    publishAvailability();
+  for (const key of KEYS) {
+    const validAt = health.keyValidAt[key] !== undefined ? health.keyValidAt[key] : startedAt;
+    const loggedAt = health.keyErrorLoggedAt[key] || 0;
+    if (now - validAt >= env.INVALID_TIMEOUT && now - loggedAt >= env.INVALID_TIMEOUT) {
+      const reason = health.lastReasons[key] || 'no reading';
+      console.error(`❌ ERROR: no valid value for ${key} for ${Math.round((now - validAt) / 1000)} s, ` +
+        `still sending last valid value ${currentValues[key]} (last problem: ${reason})`);
+      health.keyErrorLoggedAt[key] = now;
+      raised = true;
+    }
   }
-  // Report again after another timeout period and try to recover by reopening the reader
-  health.lastValidAt = now;
-  restartReader();
-  return true;
+
+  const silentFor = now - health.lastUsableAt;
+  if (silentFor >= env.INVALID_TIMEOUT) {
+    console.error(`❌ ERROR: No usable telegram from the reading head for ${Math.round(silentFor / 1000)} s ` +
+      `(${health.rejectedSinceUsable} rejected). Check the IR head position/cable.`);
+    if (!health.inError) {
+      health.inError = true;
+      publishAvailability();
+    }
+    // Report again after another timeout period and try to recover by reopening the reader
+    health.lastUsableAt = now;
+    restartReader();
+    raised = true;
+  }
+  return raised;
 }
 
 function restartReader() {
@@ -574,9 +680,8 @@ module.exports = {
   env,
   health,
   lastValidValues,
+  currentValues,
   parseMessage,
-  validateTelegram,
-  checkJumps,
   evaluateTelegram,
   processTelegram,
   checkWatchdog,
@@ -584,5 +689,16 @@ module.exports = {
   loadState,
   saveState,
   getStateFilePath,
-  resetRebaseCandidate: () => { rebaseCandidate = null; }
+  resetForTests: () => {
+    for (const obj of [lastValidValues, currentValues, rebaseCandidates, health.keyValidAt, health.keyErrorLoggedAt, health.lastReasons]) {
+      for (const key of Object.keys(obj)) delete obj[key];
+    }
+    health.inError = false;
+    health.lastUsableAt = Date.now();
+    health.rejectedSinceUsable = 0;
+    health.lastRejectLogAt = 0;
+    health.suppressedRejectLogs = 0;
+    lastUpdate = 0;
+    lastPublished = null;
+  }
 };

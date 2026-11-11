@@ -29,20 +29,29 @@ volumes:
 
 ## Data validation
 
-Only complete, consistent telegrams are published. A telegram is discarded (and logged as `BLOCKED telegram`) if
+Every register of a telegram is checked on its own. A register that fails a check keeps its last valid
+value, the others are still updated. Home Assistant always receives a complete message with all 9 keys;
+nothing is published before every register was valid at least once.
 
-- one of the 9 registers is missing or not a valid number,
-- `total` differs from `total_day + total_night` by more than `SUM_TOLERANCE`,
-- the rolling values are not ordered (`total_1d <= total_7d <= total_30d <= total_365d <= total`),
-- `current_power` exceeds `MAX_POWER_KW`,
-- a cumulative register decreases or grows faster than `MAX_POWER_KW` allows since the last valid reading.
+- **Format:** the line must be complete (`(value*unit)`), the value a number, not negative;
+  `current_power` must not exceed `MAX_POWER_KW`.
+- **Monotonic:** `total`, `total_to_grid`, `total_day` and `total_night` never decrease. A lower reading is
+  always a read error and is discarded.
+- **Physically possible:** a register may grow at most by `MAX_POWER_KW` × time since its last valid value.
+  A larger jump is discarded first and accepted as new baseline once `REBASE_CONFIRMATIONS` consecutive
+  readings are plausible among each other (each >= the previous one, possible increase). This covers a
+  long downtime of the bridge.
+- **Sum rule:** `total ≈ total_day + total_night` (`SUM_TOLERANCE`). If exactly one of the three breaks the
+  sum, that one is treated as wrong; if it is not clear which one is wrong, all three keep their last value.
+- **Rolling values:** `total_1d <= total_7d <= total_30d <= total_365d`, otherwise all four keep their last value.
+- **Self-healing:** if the stored state violates the sum rule, the deviating register is corrected from the
+  first consistent telegrams (also downwards, only in this case).
 
-If the stored baseline itself is wrong (e.g. after a meter exchange), a new baseline is accepted once
-`REBASE_CONFIRMATIONS` consecutive telegrams agree with each other.
+Only accepted values are written to `last_values_<type>.json` (with a timestamp per register).
 
-If no valid telegram arrives for `INVALID_TIMEOUT`, the bridge logs an `ERROR`, marks all sensors as
-unavailable in Home Assistant (`house/power/<type>/availability` = `offline`) and reopens the reader.
-Sensors become available again with the next valid telegram.
+Errors: a register without valid value for `INVALID_TIMEOUT` is logged as `ERROR` (its last value is still
+sent). If no usable telegram arrives at all for `INVALID_TIMEOUT`, the sensors are marked unavailable in
+Home Assistant (`house/power/<type>/availability` = `offline`) and the reader is reopened.
 
 ## Environment variables
 
@@ -58,7 +67,7 @@ Sensors become available again with the next valid telegram.
 | `REGISTER_INTERVAL` | `0` | Periodic re-send of the discovery config in ms (`0` = only on connect and HA restart) |
 | `PERSIST_PATH` | `./data` | Directory for the last valid values |
 | `MAX_POWER_KW` | `50` | Maximum plausible power of the meter |
-| `INVALID_TIMEOUT` | `300000` | ms without valid telegram until an error is raised |
-| `REBASE_CONFIRMATIONS` | `5` | Consistent telegrams needed to accept a new baseline |
+| `INVALID_TIMEOUT` | `300000` | ms without valid value / usable telegram until an error is raised |
+| `REBASE_CONFIRMATIONS` | `5` | Consistent readings needed to accept a new baseline |
 | `SUM_TOLERANCE` | `0.1` | Allowed kWh deviation for the consistency checks |
 | `DEBUG` | `false` | Verbose logging |
